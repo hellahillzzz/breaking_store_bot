@@ -1,0 +1,145 @@
+import logging
+from aiogram import Router, types, Bot
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from config import ORDER_CHAT_ID
+from database import get_categories, get_products_by_category, get_single_product, get_category_name
+
+client_router = Router()
+
+class OrderProcessStates(StatesGroup):
+    waiting_for_phone = State()
+
+def get_main_menu():
+    kb = [[KeyboardButton(text="🛍 Смотреть Каталог")], [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_catalog_nav_menu():
+    kb = [[KeyboardButton(text="⬅️ Назад в главное меню")], [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_phone_request_keyboard():
+    kb = [[KeyboardButton(text="📱 Поделиться номером телефона", request_contact=True)], [KeyboardButton(text="⬅️ Назад в главное меню")]]
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, one_time_keyboard=True)
+
+async def get_categories_keyboard():
+    builder = InlineKeyboardBuilder()
+    categories = await get_categories()
+    for cat_id, cat_name in categories.items():
+        builder.button(text=cat_name, callback_data=f"category_{cat_id}")
+    builder.adjust(1)
+    return builder.as_markup()
+
+def get_product_sizes_keyboard(product_id: str, sizes_dict: dict):
+    builder = InlineKeyboardBuilder()
+    for size_name, count in sizes_dict.items():
+        if count > 0:
+            builder.button(text=f"{size_name}", callback_data=f"buy_size:{product_id}:{size_name}")
+    builder.adjust(4)
+    return builder.as_markup()
+
+@client_router.message(Command("start"))
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("🔥 <b>Добро пожаловать в Breaking Store!</b>", parse_mode="HTML", reply_markup=get_main_menu())
+
+
+# --- НОВЫЕ ХЭНДЛЕРЫ ДЛЯ НАВИГАЦИИ ПО МЕНЮ ---
+
+@client_router.message(lambda message: message.text == "⬅️ Назад в главное меню")
+async def go_to_main_menu(message: types.Message, state: FSMContext):
+    await state.clear()  # Сбрасываем состояния, если они были
+    await message.answer("Вы вернулись в главное меню. Выберите действие:", reply_markup=get_main_menu())
+
+@client_router.message(lambda message: message.text == "📍 Адрес магазина")
+async def show_address(message: types.Message):
+    # Можешь заменить текст ниже на реальный адрес твоего магазина
+    address_text = (
+        "📍 <b>Наш адрес:</b>\n"
+        "г. Бишкек, ул. Примерная, 123 (ТЦ 'Breaking', 2 этаж)\n\n"
+        "⏰ <b>Режим работы:</b> Каждый день с 10:00 до 21:00"
+    )
+    await message.answer(address_text, parse_mode="HTML")
+
+@client_router.message(lambda message: message.text == "📱 Наш Инстаграм")
+async def show_instagram(message: types.Message):
+    # Замени ссылку на ваш настоящий Инстаграм профиль
+    insta_text = (
+    "📱 Подписывайтесь на наш Инстаграм, чтобы следить за новинками: 👉 <a href='https://www.instagram.com/breaking.store/'>breaking.store</a>"
+    )
+    await message.answer(insta_text, parse_mode="HTML", disable_web_page_preview=False)
+
+
+# --- КАТАЛОГ И КАТЕГОРИИ ---
+
+@client_router.message(lambda message: message.text == "🛍 Смотреть Каталог")
+async def show_catalog(message: types.Message):
+    markup = await get_categories_keyboard()
+    if markup.inline_keyboard:
+        await message.answer("Выбери интересующий раздел:", reply_markup=markup)
+    else:
+        await message.answer("В каталоге пока нет доступных категорий или база данных пуста.")
+
+@client_router.callback_query(lambda call: call.data.startswith("category_"))
+async def show_products_by_category(call: types.CallbackQuery):
+    cat_id = call.data.split("_")[1]
+    all_goods = await get_products_by_category(cat_id)
+    cat_name = await get_category_name(cat_id)
+
+    available_goods = [item for item in all_goods if sum(item.get("sizes", {}).values()) > 0]
+
+    if not available_goods:
+        await call.answer(f"В категории «{cat_name}» все товары распроданы.", show_alert=True)
+        return
+
+    await call.answer()
+    await call.message.answer(f"📦 Показываем товары в категории: <b>{cat_name}</b>", parse_mode="HTML", reply_markup=get_catalog_nav_menu())
+
+    for item in available_goods:
+        price_text = f"<s>{item['old_price']}</s> <b>{item['price']} сом</b> 🔥" if item.get("old_price") else f"<b>{item['price']} сом</b>"
+        desc_text = f"📝 {item['description']}\n\n" if item.get("description") else ""
+        caption = f"🏷 <b>{item['title']}</b>\n\n{desc_text}💰 Цена: {price_text}\n👇 Выберите размер:"
+
+        await call.message.answer_photo(photo=item["image"], caption=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
+
+@client_router.callback_query(lambda call: call.data.startswith("buy_size:"))
+async def client_confirm_order(call: types.CallbackQuery):
+    _, product_id, size_name = call.data.split(":")
+    product = await get_single_product(product_id)
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Да, отправить менеджеру", callback_data=f"order_confirm:{product_id}:{size_name}")
+    builder.button(text="❌ Отмена", callback_data="order_cancel")
+    builder.adjust(1)
+
+    await call.message.answer(f"🛒 <b>Подтверждение:</b> {product['title']}, размер {size_name}. Передать менеджеру?", parse_mode="HTML", reply_markup=builder.as_markup())
+
+@client_router.callback_query(lambda call: call.data.startswith("order_confirm:"))
+async def request_phone(call: types.CallbackQuery, state: FSMContext):
+    _, p_id, size = call.data.split(":")
+    await state.update_data(order_product_id=p_id, order_size=size)
+    await call.message.delete()
+    await call.message.answer("📱 Пожалуйста, поделитесь номером телефона для связи:", reply_markup=get_phone_request_keyboard())
+    await state.set_state(OrderProcessStates.waiting_for_phone)
+
+@client_router.message(OrderProcessStates.waiting_for_phone)
+async def finalize_order(message: types.Message, state: FSMContext, bot: Bot):
+    if not message.contact:
+        return await message.answer("Нажмите кнопку «📱 Поделиться номером телефона»!")
+
+    user_data = await state.get_data()
+    product = await get_single_product(user_data["order_product_id"])
+
+    msg = f"⚡️ <b>ЗАКАЗ!</b>\n👤 {message.from_user.full_name}\n📞 {message.contact.phone_number}\n👕 {product['title']}\n📏 {user_data['order_size']}\n💰 {product['price']} сом"
+
+    try:
+        await bot.send_message(chat_id=ORDER_CHAT_ID, text=msg, parse_mode="HTML")
+    except Exception:
+        logging.error("Ошибка отправки заказа", exc_info=True)
+
+    await message.answer("🎉 Заказ передан!", reply_markup=get_main_menu())
+    await state.clear()
