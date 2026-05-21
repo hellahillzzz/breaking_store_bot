@@ -75,7 +75,7 @@ async def show_address(message: types.Message):
 
 @client_router.message(lambda message: message.text == "📱 Наш Инстаграм")
 async def show_instagram(message: types.Message):
-    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking_store'>@breaking_store</a>"
+    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking.store'>@breaking.store</a>"
     await message.answer(insta_text, parse_mode="HTML")
 
 @client_router.message(lambda message: message.text == "🛍 Смотреть Каталог")
