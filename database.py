@@ -2,6 +2,7 @@
 import os
 import json  # Добавили для упаковки и распаковки списков фотографий
 from redis.asyncio import Redis
+import datetime
 
 # Конфиг подключения
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
@@ -52,7 +53,7 @@ async def get_products_by_category(category_id: str):
             continue
         sizes_data = await redis_client.hgetall(f"stock:{p_id}")
         sizes_processed = {size: int(count) for size, count in sizes_data.items()}
-        
+
         products.append({
             "id": p_id,
             "title": p_data["title"],
@@ -84,7 +85,7 @@ async def add_product_to_db(category_id: str, title: str, price: int, descriptio
     """Добавляет товар на склад Redis. image_id может быть как строкой, так и списком строк"""
     product_id = await redis_client.incr("global:product_id")
     p_key = f"product:{product_id}"
-    
+
     # Если прилетел список (массив фоток), пакуем его в JSON-строку для хранения в Redis
     if isinstance(image_id, list):
         image_value = json.dumps(image_id)
@@ -130,3 +131,70 @@ async def delete_full_product(category_id: str, product_id: str):
     await redis_client.delete(f"product:{product_id}")
     await redis_client.delete(f"stock:{product_id}")
     await redis_client.srem(f"category_items:{category_id}", product_id)
+
+
+# --- БЛОК САМОПИСНОЙ АНАЛИТИКИ ТРАФИКА ---
+
+async def log_user_activity(user_id: int, action_type: str, detail: str = ""):
+    """
+    Автоматически трекает действия пользователей в боте.
+    Использует pipeline для атомарной и быстрой отправки пачки команд.
+    """
+    pipe = redis_client.pipeline()
+
+    # Фиксируем пользователя в глобальный Set уникальных клиентов за всё время
+    # sismember вернет 0 или 1, если пользователя там нет — инкрементируем счетчик новых клиентов
+    is_known = await redis_client.sismember("analytics:all_time_users_set", user_id)
+    if not is_known:
+        pipe.sadd("analytics:all_time_users_set", user_id)
+        pipe.incr("analytics:total:new_user")
+
+    # 1. Считаем общее количество этого действия за всё время
+    pipe.incr(f"analytics:total:{action_type}")
+    if detail:
+        pipe.incr(f"analytics:total:{action_type}:{detail}")
+
+    # 2. Считаем уникальных пользователей за сегодняшний день
+    today = datetime.date.today().isoformat()
+    pipe.sadd(f"analytics:daily_users:{today}", user_id)
+
+    # 3. Считаем действие в разрезе сегодняшнего дня
+    pipe.incr(f"analytics:daily:{today}:{action_type}")
+    if detail:
+        pipe.incr(f"analytics:daily:{today}:{action_type}:{detail}")
+
+    await pipe.execute()
+
+async def get_analytics_report() -> dict:
+    """Собирает метрики трафика из Redis за сегодня и за всё время"""
+    today = datetime.date.today().isoformat()
+
+    # Запрашиваем текущие метрики
+    daily_users_count = await redis_client.scard(f"analytics:daily_users:{today}") or 0
+    daily_catalog_views = await redis_client.get(f"analytics:daily:{today}:catalog_view") or 0
+    daily_orders = await redis_client.get(f"analytics:daily:{today}:order_success") or 0
+
+    total_users_ever = await redis_client.get("analytics:total:new_user") or 0
+    total_catalog_views = await redis_client.get("analytics:total:catalog_view") or 0
+    total_orders = await redis_client.get("analytics:total:order_success") or 0
+
+    # Высчитываем популярность разделов среди клиентов за всё время
+    categories = await get_categories()
+    cat_stats = {}
+    for cat_id, cat_name in categories.items():
+        views = await redis_client.get(f"analytics:total:category_click:{cat_id}") or 0
+        if int(views) > 0:
+            cat_stats[cat_name] = int(views)
+
+    # Сортируем категории по убыванию кликов
+    top_categories = sorted(cat_stats.items(), key=lambda x: x[1], reverse=True)
+
+    return {
+        "today_users": int(daily_users_count),
+        "today_catalog": int(daily_catalog_views),
+        "today_orders": int(daily_orders),
+        "total_users": int(total_users_ever),
+        "total_catalog": int(total_catalog_views),
+        "total_orders": int(total_orders),
+        "top_categories": top_categories
+    }

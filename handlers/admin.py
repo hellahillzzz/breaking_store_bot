@@ -1,4 +1,5 @@
 # handlers/admin.py
+import datetime
 from aiogram import Router, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -9,7 +10,7 @@ from config import ADMIN_IDS
 from database import (
     get_categories, get_category_name, get_products_by_category, get_single_product,
     add_product_to_db, update_product_price, reset_product_promo,
-    reduce_product_stock, delete_full_product
+    reduce_product_stock, delete_full_product, get_analytics_report
 )
 
 admin_router = Router()
@@ -42,7 +43,7 @@ def get_admin_menu():
     kb = [
         [types.KeyboardButton(text="➕ Добавить товар"), types.KeyboardButton(text="📉 Списать остатки")],
         [types.KeyboardButton(text="🏷 Изменить цену / Акция"), types.KeyboardButton(text="📦 Инвентаризация")],
-        [types.KeyboardButton(text="⬅️ Выйти из админки")]
+        [types.KeyboardButton(text="📊 Аналитика трафика"), types.KeyboardButton(text="⬅️ Выйти из админки")]
     ]
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
@@ -237,10 +238,10 @@ async def admin_save_photo(message: types.Message, state: FSMContext):
 
     photos_list.append(photo_file_id)
     await state.update_data(product_photos=photos_list)
-    await message.delete()  # Стираем сообщение с фотографией от админа
+    await message.delete()  # Моментально стираем сырое фото админа, чтобы не захламлять чат
 
     try:
-        # Обновляем текст одного базового сообщения
+        # Редактируем ОДНО базовое сообщение счетчиком
         await message.bot.edit_message_text(
             chat_id=message.chat.id,
             message_id=photo_msg_id,
@@ -408,7 +409,7 @@ async def admin_stock_get_reduce_count(call: types.CallbackQuery, state: FSMCont
     size_to_reduce = call.data.split(":")[1]
     await state.update_data(sc_size=size_to_reduce)
     await call.answer()
-    # УБРАНЫ ТЕГИ ТЕКСТА ПО ЗАПРОСУ
+    # ЧИСТЫЙ РАЗМЕР БЕЗ ТЕГОВ СТРОГО ПО ЗАПРОСУ
     await call.message.answer(text=f"Сколько штук размера {size_to_reduce} продано?")
 
 # --- БЕСШОВНОЕ НЕПРЕРЫВНОЕ СПИСАНИЕ ---
@@ -433,7 +434,7 @@ async def admin_stock_execute_reduce(message: types.Message, state: FSMContext):
         
     await reduce_product_stock(item_id, size_name, reduce_by)
     
-    # Стираем сообщение со старыми кнопками размеров, чтобы не плодить интерфейсы
+    # Стираем прошлое сообщение со старыми остатками кнопок, чтобы чат оставался чистым
     if last_msg_id:
         try:
             await message.bot.delete_message(chat_id=message.chat.id, message_id=last_msg_id)
@@ -442,7 +443,7 @@ async def admin_stock_execute_reduce(message: types.Message, state: FSMContext):
             
     await message.answer("📉 Остатки обновлены!")
     
-    # Сразу получаем свежее состояние товара из БД и перевыводим размеры
+    # Вытягиваем свежие остатки из базы данных и динамически перевыводим инлайн-клавиатуру размеров
     updated_item = await get_single_product(item_id)
     markup, has_sizes = get_stock_sizes_keyboard(cat_id, item_id, updated_item["sizes"])
     
@@ -479,3 +480,39 @@ async def admin_stock_delete_full(call: types.CallbackQuery, state: FSMContext):
         await call.message.answer(text="✅ Карточка удалена.\n\nДоступные товары в категории:", reply_markup=builder.as_markup())
         
     await state.clear()
+
+# --- ОТЧЕТ САМОПИСНОЙ АНАЛИТИКИ ТРАФИКА ---
+@admin_router.message(lambda message: message.text == "📊 Аналитика трафика")
+async def admin_show_analytics(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+        
+    data = await get_analytics_report()
+    
+    conversion_today = 0.0
+    if data["today_users"] > 0 and data["today_orders"] > 0:
+        conversion_today = (data["today_orders"] / data["today_users"]) * 100
+
+    report = (
+        "📊 <b>МОНИТОРИНГ ТРАФИКА И КОНВЕРСИИ</b>\n\n"
+        f"📅 <b>За сегодня ({datetime.date.today().strftime('%d.%m.%Y')}):</b>\n"
+        f"• Активных клиентов в боте: <code>{data['today_users']}</code> чел.\n"
+        f"• Просмотров каталога: <code>{data['today_catalog']}</code> раз\n"
+        f"• Оформлено заказов: <code>{data['today_orders']}</code> шт.\n"
+        f"• Конверсия за смену: <code>{conversion_today:.1f}%</code>\n\n"
+        
+        f"📈 <b>За всё время работы:</b>\n"
+        f"• Всего уникальных клиентов: <code>{data['total_users']}</code> чел.\n"
+        f"• Общих просмотров каталога: <code>{data['total_catalog']}</code>\n"
+        f"• Всего успешных заказов: <code>{data['total_orders']}</code>\n\n"
+        
+        "🔥 <b>Рейтинг популярности разделов:</b>\n"
+    )
+    
+    if data["top_categories"]:
+        for idx, (cat_name, views) in enumerate(data["top_categories"], 1):
+            report += f" {idx}. {cat_name} — <code>{views}</code> переходов\n"
+    else:
+        report += "  └ <i>Данных по кликам пока нет</i>\n"
+        
+    await message.answer(text=report, parse_mode="HTML")
