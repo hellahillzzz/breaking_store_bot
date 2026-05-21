@@ -1,10 +1,13 @@
+# handlers/client.py
 import logging
 from aiogram import Router, types, Bot
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+# Импортируем сборщик медиагрупп для альбомов
+from aiogram.utils.media_group import MediaGroupBuilder
 
 from config import ORDER_CHAT_ID
 from database import get_categories, get_products_by_category, get_single_product, get_category_name
@@ -15,15 +18,24 @@ class OrderProcessStates(StatesGroup):
     waiting_for_phone = State()
 
 def get_main_menu():
-    kb = [[KeyboardButton(text="🛍 Смотреть Каталог")], [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]]
+    kb = [
+        [KeyboardButton(text="🛍 Смотреть Каталог")], 
+        [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]
+    ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 def get_catalog_nav_menu():
-    kb = [[KeyboardButton(text="⬅️ Назад в главное меню")], [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]]
+    kb = [
+        [KeyboardButton(text="⬅️ Назад в главное меню")], 
+        [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]
+    ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 def get_phone_request_keyboard():
-    kb = [[KeyboardButton(text="📱 Поделиться номером телефона", request_contact=True)], [KeyboardButton(text="⬅️ Назад в главное меню")]]
+    kb = [
+        [KeyboardButton(text="📱 Поделиться номером телефона", request_contact=True)], 
+        [KeyboardButton(text="⬅️ Назад в главное меню")]
+    ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, one_time_keyboard=True)
 
 async def get_categories_keyboard():
@@ -47,17 +59,13 @@ async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer("🔥 <b>Добро пожаловать в Breaking Store!</b>", parse_mode="HTML", reply_markup=get_main_menu())
 
-
-# --- НОВЫЕ ХЭНДЛЕРЫ ДЛЯ НАВИГАЦИИ ПО МЕНЮ ---
-
 @client_router.message(lambda message: message.text == "⬅️ Назад в главное меню")
 async def go_to_main_menu(message: types.Message, state: FSMContext):
-    await state.clear()  # Сбрасываем состояния, если они были
+    await state.clear()
     await message.answer("Вы вернулись в главное меню. Выберите действие:", reply_markup=get_main_menu())
 
 @client_router.message(lambda message: message.text == "📍 Адрес магазина")
 async def show_address(message: types.Message):
-    # Можешь заменить текст ниже на реальный адрес твоего магазина
     address_text = (
         "📍 <b>Наш адрес:</b>\n"
         "г. Бишкек, ул. Примерная, 123 (ТЦ 'Breaking', 2 этаж)\n\n"
@@ -67,14 +75,8 @@ async def show_address(message: types.Message):
 
 @client_router.message(lambda message: message.text == "📱 Наш Инстаграм")
 async def show_instagram(message: types.Message):
-    # Замени ссылку на ваш настоящий Инстаграм профиль
-    insta_text = (
-    "📱 Подписывайтесь на наш Инстаграм, чтобы следить за новинками: 👉 <a href='https://www.instagram.com/breaking.store/'>breaking.store</a>"
-    )
-    await message.answer(insta_text, parse_mode="HTML", disable_web_page_preview=False)
-
-
-# --- КАТАЛОГ И КАТЕГОРИИ ---
+    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking_store'>@breaking_store</a>"
+    await message.answer(insta_text, parse_mode="HTML")
 
 @client_router.message(lambda message: message.text == "🛍 Смотреть Каталог")
 async def show_catalog(message: types.Message):
@@ -84,6 +86,7 @@ async def show_catalog(message: types.Message):
     else:
         await message.answer("В каталоге пока нет доступных категорий или база данных пуста.")
 
+# --- УМНЫЙ ВЫВОД КАРТОЧЕК (ОДНО ФОТО ИЛИ АЛЬБОМ) ---
 @client_router.callback_query(lambda call: call.data.startswith("category_"))
 async def show_products_by_category(call: types.CallbackQuery):
     cat_id = call.data.split("_")[1]
@@ -104,7 +107,36 @@ async def show_products_by_category(call: types.CallbackQuery):
         desc_text = f"📝 {item['description']}\n\n" if item.get("description") else ""
         caption = f"🏷 <b>{item['title']}</b>\n\n{desc_text}💰 Цена: {price_text}\n👇 Выберите размер:"
 
-        await call.message.answer_photo(photo=item["image"], caption=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
+        images = item["image"]
+        
+        if isinstance(images, list) and len(images) > 1:
+            # Сценарий А: Загружено несколько фоток (Альбом)
+            media_group = MediaGroupBuilder()  # Конструктор оставляем пустым!
+            
+            # Описание вешаем строго на первый элемент альбома
+            media_group.add_photo(media=images[0], caption=caption, parse_mode="HTML")
+            
+            # Догружаем остальные фотографии
+            for img_id in images[1:]:
+                media_group.add_photo(media=img_id)
+            
+            try:
+                # Отправляем весь альбом целиком
+                await call.message.answer_media_group(media=media_group.build())
+                # Следом шлем инлайн-кнопки (к альбомам инлайны технически прикрепить нельзя)
+                await call.message.answer(
+                    text=f"👆 Выберите размер для заказа <b>{item['title']}</b>:", 
+                    parse_mode="HTML", 
+                    reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"])
+                )
+            except Exception as e:
+                logging.error(f"Ошибка отправки альбома для товара {item['id']}: {e}")
+                # Резервный вариант, если Telegram затупит на медиагруппе
+                await call.message.answer(text=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
+        else:
+            # Сценарий Б: Фотография всего одна (или старый формат записи строки)
+            single_img = images[0] if isinstance(images, list) else images
+            await call.message.answer_photo(photo=single_img, caption=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
 
 @client_router.callback_query(lambda call: call.data.startswith("buy_size:"))
 async def client_confirm_order(call: types.CallbackQuery):
@@ -134,12 +166,19 @@ async def finalize_order(message: types.Message, state: FSMContext, bot: Bot):
     user_data = await state.get_data()
     product = await get_single_product(user_data["order_product_id"])
 
-    msg = f"⚡️ <b>ЗАКАЗ!</b>\n👤 {message.from_user.full_name}\n📞 {message.contact.phone_number}\n👕 {product['title']}\n📏 {user_data['order_size']}\n💰 {product['price']} сом"
+    msg = (
+        f"⚡️ <b>ЗАКАЗ!</b>\n"
+        f"👤 {message.from_user.full_name}\n"
+        f"📞 {message.contact.phone_number}\n"
+        f"👕 {product['title']}\n"
+        f"📏 {user_data['order_size']}\n"
+        f"💰 {product['price']} сом"
+    )
 
     try:
         await bot.send_message(chat_id=ORDER_CHAT_ID, text=msg, parse_mode="HTML")
     except Exception:
-        logging.error("Ошибка отправки заказа", exc_info=True)
+        logging.error("Ошибка отправки заказа в группу менеджеров", exc_info=True)
 
     await message.answer("🎉 Заказ передан!", reply_markup=get_main_menu())
     await state.clear()
