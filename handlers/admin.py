@@ -21,7 +21,7 @@ class AddProductStates(StatesGroup):
     waiting_for_description = State()
     waiting_for_size_name = State()
     waiting_for_size_count = State()
-    waiting_for_photo = State()  # Состояние для сбора списка фотографий
+    waiting_for_photo = State()
 
 class ManageStockStates(StatesGroup):
     choosing_category = State()
@@ -64,6 +64,17 @@ def get_finish_photos_keyboard():
     builder = InlineKeyboardBuilder()
     builder.button(text="✅ Завершить отправку фото", callback_data="finish_photos_input")
     return builder.as_markup()
+
+def get_stock_sizes_keyboard(cat_id: str, item_id: str, sizes_dict: dict):
+    builder = InlineKeyboardBuilder()
+    has_sizes = False
+    for size, count in sizes_dict.items():
+        if count > 0:
+            has_sizes = True
+            builder.button(text=f"Размер {size} ({count} шт)", callback_data=f"stock_size:{size}")
+    builder.adjust(1)
+    builder.row(types.InlineKeyboardButton(text="🗑 УДАЛИТЬ КАРТОЧКУ ТОВАРА", callback_data="stock_delete_full_item"))
+    return builder.as_markup(), has_sizes
 
 # --- ВХОД В АДМИНКУ ---
 @admin_router.message(Command("admin"))
@@ -156,7 +167,8 @@ async def admin_save_description_text(message: types.Message, state: FSMContext)
     cat_id = user_data["chosen_category"]
     if cat_id == "accessories":
         await state.update_data(temp_sizes={"One Size": 1})
-        await message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+        msg = await message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+        await state.update_data(photo_msg_id=msg.message_id)
         await state.set_state(AddProductStates.waiting_for_photo)
     else:
         await message.answer(text="Описание сохранено. Введите РАЗМЕРЫ:", reply_markup=get_sizes_setup_keyboard(cat_id))
@@ -170,7 +182,8 @@ async def admin_skip_description(call: types.CallbackQuery, state: FSMContext):
     cat_id = user_data["chosen_category"]
     if cat_id == "accessories":
         await state.update_data(temp_sizes={"One Size": 1})
-        await call.message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+        msg = await call.message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+        await state.update_data(photo_msg_id=msg.message_id)
         await state.set_state(AddProductStates.waiting_for_photo)
     else:
         await call.message.answer(text="Без описания. Введите РАЗМЕРЫ:", reply_markup=get_sizes_setup_keyboard(cat_id))
@@ -180,7 +193,7 @@ async def admin_skip_description(call: types.CallbackQuery, state: FSMContext):
 async def admin_select_size_button(call: types.CallbackQuery, state: FSMContext):
     selected_size = call.data.replace("setup_size_", "")
     await state.update_data(current_editing_size=selected_size)
-    await call.message.answer(text=f"Количество для размера <b>{selected_size}</b>:", parse_mode="HTML")
+    await call.message.answer(text=f"Количество для размера {selected_size}:")
     await state.set_state(AddProductStates.waiting_for_size_count)
     await call.answer()
 
@@ -205,27 +218,38 @@ async def admin_finish_sizes(call: types.CallbackQuery, state: FSMContext):
     if not user_data["temp_sizes"]:
         await call.answer("Вы не добавили ни одного размера!", show_alert=True)
         return
-    await call.message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+    msg = await call.message.answer("Отправьте ФОТОГРАФИИ товара (от 1 до 5 штук):")
+    await state.update_data(photo_msg_id=msg.message_id)
     await state.set_state(AddProductStates.waiting_for_photo)
     await call.answer()
 
-# --- СБОР ФОТОАЛЬБОМА ---
+# --- СБОР ФОТО БЕЗ СПАМА УВЕДОМЛЕНИЯМИ ---
 @admin_router.message(AddProductStates.waiting_for_photo, lambda message: message.photo)
 async def admin_save_photo(message: types.Message, state: FSMContext):
     photo_file_id = message.photo[-1].file_id
     user_data = await state.get_data()
     photos_list = user_data.get("product_photos", [])
+    photo_msg_id = user_data.get("photo_msg_id")
 
     if len(photos_list) >= 5:
-        return await message.answer("❌ Ошибка! Максимальное количество фоток — 5. Лишние загружены не будут. Нажмите кнопку ниже для завершения.")
+        await message.delete()
+        return
 
     photos_list.append(photo_file_id)
     await state.update_data(product_photos=photos_list)
+    await message.delete()  # Стираем сообщение с фотографией от админа
 
-    await message.answer(
-        text=f"📸 Фото #{len(photos_list)} успешно получено.\nВы можете прислать еще фотографии или завершить добавление.",
-        reply_markup=get_finish_photos_keyboard()
-    )
+    try:
+        # Обновляем текст одного базового сообщения
+        await message.bot.edit_message_text(
+            chat_id=message.chat.id,
+            message_id=photo_msg_id,
+            text=f"📸 <b>{len(photos_list)} фотографии успешно загружены.</b>\nВы можете отправить еще или завершить добавление.",
+            parse_mode="HTML",
+            reply_markup=get_finish_photos_keyboard()
+        )
+    except Exception:
+        pass
 
 @admin_router.callback_query(lambda call: call.data == "finish_photos_input", AddProductStates.waiting_for_photo)
 async def admin_execute_save_product(call: types.CallbackQuery, state: FSMContext):
@@ -339,7 +363,7 @@ async def admin_price_execute(message: types.Message, state: FSMContext):
     await message.answer(text=msg, parse_mode="HTML", reply_markup=get_admin_menu())
     await state.clear()
 
-# --- СПИСАНИЕ ОСТАТКОВ / УДАЛЕНИЕ ---
+# --- СПИСАНИЕ ОСТАТКОВ ---
 @admin_router.message(lambda message: message.text == "📉 Списать остатки")
 async def admin_manage_stock_start(message: types.Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
@@ -372,13 +396,11 @@ async def admin_stock_choose_size(call: types.CallbackQuery, state: FSMContext):
     _, cat_id, item_id = call.data.split(":")
     item = await get_single_product(item_id)
     await state.update_data(sc_cat=cat_id, sc_item=item_id)
-    builder = InlineKeyboardBuilder()
-    for size, count in item["sizes"].items():
-        if count > 0:
-            builder.button(text=f"Размер {size} ({count} шт)", callback_data=f"stock_size:{size}")
-    builder.adjust(1)
-    builder.row(types.InlineKeyboardButton(text="🗑 УДАЛИТЬ КАРТОЧКУ ТОВАРА", callback_data="stock_delete_full_item"))
-    await call.message.answer(f"Какой размер у <b>{item['title']}</b> списать?", parse_mode="HTML", reply_markup=builder.as_markup())
+    await call.answer()
+    
+    markup, _ = get_stock_sizes_keyboard(cat_id, item_id, item["sizes"])
+    msg = await call.message.answer(f"Какой размер у {item['title']} хотите настроить?", reply_markup=markup)
+    await state.update_data(last_stock_msg_id=msg.message_id)
     await state.set_state(ManageStockStates.waiting_for_reduce_count)
 
 @admin_router.callback_query(lambda call: call.data.startswith("stock_size:"), ManageStockStates.waiting_for_reduce_count)
@@ -386,8 +408,10 @@ async def admin_stock_get_reduce_count(call: types.CallbackQuery, state: FSMCont
     size_to_reduce = call.data.split(":")[1]
     await state.update_data(sc_size=size_to_reduce)
     await call.answer()
-    await call.message.answer(text=f"Сколько штук размера <b>{size_to_reduce}</b> продано?")
+    # УБРАНЫ ТЕГИ ТЕКСТА ПО ЗАПРОСУ
+    await call.message.answer(text=f"Сколько штук размера {size_to_reduce} продано?")
 
+# --- БЕСШОВНОЕ НЕПРЕРЫВНОЕ СПИСАНИЕ ---
 @admin_router.message(ManageStockStates.waiting_for_reduce_count)
 async def admin_stock_execute_reduce(message: types.Message, state: FSMContext):
     if not message.text.isdigit():
@@ -396,17 +420,40 @@ async def admin_stock_execute_reduce(message: types.Message, state: FSMContext):
     reduce_by = int(message.text)
     user_data = await state.get_data()
     item_id = user_data["sc_item"]
+    cat_id = user_data["sc_cat"]
     size_name = user_data["sc_size"]
+    last_msg_id = user_data.get("last_stock_msg_id")
+    
     item = await get_single_product(item_id)
     current_stock = item["sizes"][size_name]
+    
     if reduce_by > current_stock:
         await message.answer(f"На складе всего {current_stock} шт. Введите заново:")
         return
+        
     await reduce_product_stock(item_id, size_name, reduce_by)
-    await message.answer(text=f"📉 Остатки обновлены!", reply_markup=get_admin_menu())
-    await state.clear()
+    
+    # Стираем сообщение со старыми кнопками размеров, чтобы не плодить интерфейсы
+    if last_msg_id:
+        try:
+            await message.bot.delete_message(chat_id=message.chat.id, message_id=last_msg_id)
+        except Exception:
+            pass
+            
+    await message.answer("📉 Остатки обновлены!")
+    
+    # Сразу получаем свежее состояние товара из БД и перевыводим размеры
+    updated_item = await get_single_product(item_id)
+    markup, has_sizes = get_stock_sizes_keyboard(cat_id, item_id, updated_item["sizes"])
+    
+    if has_sizes:
+        msg = await message.answer(f"Выберите следующий размер у {updated_item['title']}:", reply_markup=markup)
+        await state.update_data(last_stock_msg_id=msg.message_id)
+    else:
+        await message.answer("📦 Все размеры этого товара полностью списаны в ноль!", reply_markup=get_admin_menu())
+        await state.clear()
 
-# --- ИСПРАВЛЕННОЕ ПОЛНОЕ УДАЛЕНИЕ КАРТОЧКИ ТОВАРА ---
+# --- ПОЛНОЕ УДАЛЕНИЕ КАРТОЧКИ ---
 @admin_router.callback_query(lambda call: call.data == "stock_delete_full_item", ManageStockStates.waiting_for_reduce_count)
 async def admin_stock_delete_full(call: types.CallbackQuery, state: FSMContext):
     user_data = await state.get_data()
@@ -416,30 +463,19 @@ async def admin_stock_delete_full(call: types.CallbackQuery, state: FSMContext):
     item = await get_single_product(item_id)
     product_title = item["title"] if item else "Товар"
 
-    # Удаляем из Redis
     await delete_full_product(cat_id, item_id)
-    
-    # Сбрасываем часики загрузки и показываем алерт
     await call.answer(f"🗑 Карточка «{product_title}» полностью удалена!", show_alert=True)
     await call.message.delete()
     
-    # Проверяем, остались ли еще товары в этой категории
     goods = await get_products_by_category(cat_id)
     
     if not goods:
-        await call.message.answer(
-            text="📦 В этой категории больше нет товаров.\nВы вернулись в главное меню админки.",
-            reply_markup=get_admin_menu()
-        )
+        await call.message.answer(text="📦 В этой категории больше нет товаров.", reply_markup=get_admin_menu())
     else:
         builder = InlineKeyboardBuilder()
         for remaining_item in goods:
             builder.button(text=f"📦 {remaining_item['title']}", callback_data=f"stock_item:{cat_id}:{remaining_item['id']}")
         builder.adjust(1)
-        
-        await call.message.answer(
-            text="✅ Карточка удалена.\n\nДоступные товары в этой категории:",
-            reply_markup=builder.as_markup()
-        )
+        await call.message.answer(text="✅ Карточка удалена.\n\nДоступные товары в категории:", reply_markup=builder.as_markup())
         
     await state.clear()

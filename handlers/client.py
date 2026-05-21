@@ -6,7 +6,6 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-# Импортируем сборщик медиагрупп для альбомов
 from aiogram.utils.media_group import MediaGroupBuilder
 
 from config import ORDER_CHAT_ID
@@ -34,6 +33,7 @@ def get_catalog_nav_menu():
 def get_phone_request_keyboard():
     kb = [
         [KeyboardButton(text="📱 Поделиться номером телефона", request_contact=True)], 
+        [KeyboardButton(text="⏭ Продолжить без номера")],
         [KeyboardButton(text="⬅️ Назад в главное меню")]
     ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, one_time_keyboard=True)
@@ -84,9 +84,8 @@ async def show_catalog(message: types.Message):
     if markup.inline_keyboard:
         await message.answer("Выбери интересующий раздел:", reply_markup=markup)
     else:
-        await message.answer("В каталоге пока нет доступных категорий или база данных пуста.")
+        await message.answer("В каталоге пока нет доступных категорий.")
 
-# --- УМНЫЙ ВЫВОД КАРТОЧЕК (ОДНО ФОТО ИЛИ АЛЬБОМ) ---
 @client_router.callback_query(lambda call: call.data.startswith("category_"))
 async def show_products_by_category(call: types.CallbackQuery):
     cat_id = call.data.split("_")[1]
@@ -110,31 +109,17 @@ async def show_products_by_category(call: types.CallbackQuery):
         images = item["image"]
         
         if isinstance(images, list) and len(images) > 1:
-            # Сценарий А: Загружено несколько фоток (Альбом)
-            media_group = MediaGroupBuilder()  # Конструктор оставляем пустым!
-            
-            # Описание вешаем строго на первый элемент альбома
+            media_group = MediaGroupBuilder()
             media_group.add_photo(media=images[0], caption=caption, parse_mode="HTML")
-            
-            # Догружаем остальные фотографии
             for img_id in images[1:]:
                 media_group.add_photo(media=img_id)
-            
             try:
-                # Отправляем весь альбом целиком
                 await call.message.answer_media_group(media=media_group.build())
-                # Следом шлем инлайн-кнопки (к альбомам инлайны технически прикрепить нельзя)
-                await call.message.answer(
-                    text=f"👆 Выберите размер для заказа <b>{item['title']}</b>:", 
-                    parse_mode="HTML", 
-                    reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"])
-                )
+                await call.message.answer(text=f"👆 Выберите размер для заказа <b>{item['title']}</b>:", parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
             except Exception as e:
-                logging.error(f"Ошибка отправки альбома для товара {item['id']}: {e}")
-                # Резервный вариант, если Telegram затупит на медиагруппе
+                logging.error(f"Ошибка альбома: {e}")
                 await call.message.answer(text=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
         else:
-            # Сценарий Б: Фотография всего одна (или старый формат записи строки)
             single_img = images[0] if isinstance(images, list) else images
             await call.message.answer_photo(photo=single_img, caption=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
 
@@ -155,30 +140,48 @@ async def request_phone(call: types.CallbackQuery, state: FSMContext):
     _, p_id, size = call.data.split(":")
     await state.update_data(order_product_id=p_id, order_size=size)
     await call.message.delete()
-    await call.message.answer("📱 Пожалуйста, поделитесь номером телефона для связи:", reply_markup=get_phone_request_keyboard())
+    
+    # ДОБАВЛЕНО ТЕКСТОВОЕ ПРЕДУПРЕЖДЕНИЕ И КНОПКА ОТКАЗА
+    await call.message.answer(
+        "📱 <b>Пожалуйста, поделитесь номером телефона для связи:</b>\n\n"
+        "⚠️ <i>Важно: убедитесь, что в ваших настройках конфиденциальности разрешены входящие сообщения от незнакомых аккаунтов. Если ваши личные сообщения закрыты, менеджер не сможет написать вам!</i>",
+        parse_mode="HTML",
+        reply_markup=get_phone_request_keyboard()
+    )
     await state.set_state(OrderProcessStates.waiting_for_phone)
 
 @client_router.message(OrderProcessStates.waiting_for_phone)
 async def finalize_order(message: types.Message, state: FSMContext, bot: Bot):
-    if not message.contact:
-        return await message.answer("Нажмите кнопку «📱 Поделиться номером телефона»!")
+    # Если нажата текстовая кнопка возврата в меню
+    if message.text == "⬅️ Назад в главное меню":
+        await state.clear()
+        return await message.answer("Заказ отменен. Вы вернулись в главное меню.", reply_markup=get_main_menu())
 
     user_data = await state.get_data()
     product = await get_single_product(user_data["order_product_id"])
 
+    # Проверяем, как именно завершается шаг: через контакт или через кнопку "Продолжить без номера"
+    if message.contact:
+        phone_info = message.contact.phone_number
+    elif message.text == "⏭ Продолжить без номера":
+        phone_info = "Не указан (связь по Telegram-аккаунту)"
+    else:
+        return await message.answer("Используйте кнопки на клавиатуре ниже для продолжения заказа!")
+
+    username_str = f" (@{message.from_user.username})" if message.from_user.username else ""
     msg = (
         f"⚡️ <b>ЗАКАЗ!</b>\n"
-        f"👤 {message.from_user.full_name}\n"
-        f"📞 {message.contact.phone_number}\n"
-        f"👕 {product['title']}\n"
-        f"📏 {user_data['order_size']}\n"
-        f"💰 {product['price']} сом"
+        f"👤 {message.from_user.full_name}{username_str}\n"
+        f"📞 Номер: <code>{phone_info}</code>\n"
+        f"👕 Товар: {product['title']}\n"
+        f"📏 Размер: {user_data['order_size']}\n"
+        f"💰 Цена: {product['price']} сом"
     )
 
     try:
         await bot.send_message(chat_id=ORDER_CHAT_ID, text=msg, parse_mode="HTML")
     except Exception:
-        logging.error("Ошибка отправки заказа в группу менеджеров", exc_info=True)
+        logging.error("Ошибка отправки заказа в группу", exc_info=True)
 
-    await message.answer("🎉 Заказ передан!", reply_markup=get_main_menu())
+    await message.answer("🎉 <b>Ваш заказ успешно передан менеджеру!</b>\nОжидайте, мы скоро свяжемся с вами.", parse_mode="HTML", reply_markup=get_main_menu())
     await state.clear()
