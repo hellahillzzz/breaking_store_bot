@@ -1,8 +1,7 @@
-# database.py
 import os
-import json  # Добавили для упаковки и распаковки списков фотографий
-from redis.asyncio import Redis
+import json
 import datetime
+from redis.asyncio import Redis
 
 # Конфиг подключения
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
@@ -17,9 +16,12 @@ async def init_db():
     categories_exist = await redis_client.exists("categories")
     if not categories_exist:
         await redis_client.hset("categories", mapping={
-            "jackets": "Куртки",
-            "hoodies": "Худи / Свитшоты",
-            "sneakers": "Обувь"
+            "jackets": "🧥 Верхняя одежда / Куртки",
+            "hoodies": "🧥 Худи / Свитшоты",
+            "sneakers": "👟 Обувь / Кроссовки",
+            "tshirts": "👕 Футболки / Майки",
+            "jeans": "👖 Брюки / Джинсы / Шорты",
+            "accessories": "🎒 Аксессуары / Кепки / Сумки"
         })
         print("[DB] Базовые категории инициализированы в Redis!")
 
@@ -143,7 +145,6 @@ async def log_user_activity(user_id: int, action_type: str, detail: str = ""):
     pipe = redis_client.pipeline()
 
     # Фиксируем пользователя в глобальный Set уникальных клиентов за всё время
-    # sismember вернет 0 или 1, если пользователя там нет — инкрементируем счетчик новых клиентов
     is_known = await redis_client.sismember("analytics:all_time_users_set", user_id)
     if not is_known:
         pipe.sadd("analytics:all_time_users_set", user_id)

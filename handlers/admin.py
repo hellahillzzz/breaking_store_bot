@@ -1,5 +1,8 @@
 # handlers/admin.py
 import datetime
+import io
+import zipfile
+from html import escape
 from aiogram import Router, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -14,6 +17,12 @@ from database import (
 )
 
 admin_router = Router()
+
+def html_escape(value) -> str:
+    return escape(str(value), quote=False)
+
+def xml_escape(value) -> str:
+    return escape(str(value), quote=True)
 
 class AddProductStates(StatesGroup):
     choosing_category = State()
@@ -43,9 +52,82 @@ def get_admin_menu():
     kb = [
         [types.KeyboardButton(text="➕ Добавить товар"), types.KeyboardButton(text="📉 Списать остатки")],
         [types.KeyboardButton(text="🏷 Изменить цену / Акция"), types.KeyboardButton(text="📦 Инвентаризация")],
+        [types.KeyboardButton(text="📤 Экспорт остатков Excel")],
         [types.KeyboardButton(text="📊 Аналитика трафика"), types.KeyboardButton(text="⬅️ Выйти из админки")]
     ]
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def column_letter(index: int) -> str:
+    result = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        result = chr(65 + remainder) + result
+    return result
+
+def make_xlsx(rows: list[list[object]]) -> bytes:
+    sheet_rows = []
+    for row_index, row in enumerate(rows, 1):
+        cells = []
+        for col_index, value in enumerate(row, 1):
+            cell_ref = f"{column_letter(col_index)}{row_index}"
+            if isinstance(value, int):
+                cells.append(f'<c r="{cell_ref}"><v>{value}</v></c>')
+            else:
+                cells.append(
+                    f'<c r="{cell_ref}" t="inlineStr"><is><t>{xml_escape(value)}</t></is></c>'
+                )
+        sheet_rows.append(f'<row r="{row_index}">{"".join(cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<cols>'
+        '<col min="1" max="1" width="18" customWidth="1"/>'
+        '<col min="2" max="2" width="10" customWidth="1"/>'
+        '<col min="3" max="3" width="34" customWidth="1"/>'
+        '<col min="4" max="4" width="14" customWidth="1"/>'
+        '<col min="5" max="8" width="14" customWidth="1"/>'
+        '</cols>'
+        f'<sheetData>{"".join(sheet_rows)}</sheetData>'
+        '</worksheet>'
+    )
+    files = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '</Types>'
+        ),
+        "_rels/.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        ),
+        "xl/workbook.xml": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Остатки" sheetId="1" r:id="rId1"/></sheets>'
+            '</workbook>'
+        ),
+        "xl/_rels/workbook.xml.rels": (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '</Relationships>'
+        ),
+        "xl/worksheets/sheet1.xml": sheet_xml,
+    }
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path, content in files.items():
+            archive.writestr(path, content)
+    return buffer.getvalue()
 
 def get_sizes_setup_keyboard(category_id: str):
     builder = InlineKeyboardBuilder()
@@ -77,6 +159,51 @@ def get_stock_sizes_keyboard(cat_id: str, item_id: str, sizes_dict: dict):
     builder.row(types.InlineKeyboardButton(text="🗑 УДАЛИТЬ КАРТОЧКУ ТОВАРА", callback_data="stock_delete_full_item"))
     return builder.as_markup(), has_sizes
 
+def format_stock_summary(sizes_dict: dict) -> str:
+    available_sizes = [
+        f"{size}: {count} шт"
+        for size, count in sizes_dict.items()
+        if count > 0
+    ]
+    return ", ".join(available_sizes) if available_sizes else "нет в наличии"
+
+def compact_button_text(text: str, max_length: int = 52) -> str:
+    return text if len(text) <= max_length else text[:max_length - 1].rstrip() + "…"
+
+async def build_category_products_overview(show_prices: bool = False) -> str:
+    categories = await get_categories()
+    lines = []
+    max_chars = 3200
+    for cat_id, cat_name in categories.items():
+        goods = await get_products_by_category(cat_id)
+        lines.append(f"📂 <b>{html_escape(cat_name)}</b>")
+        if not goods:
+            lines.append("  └ товаров нет")
+            continue
+
+        for item in goods:
+            total_stock = sum(item.get("sizes", {}).values())
+            stock_summary = format_stock_summary(item.get("sizes", {}))
+            if show_prices:
+                price = html_escape(item["price"])
+                old_price = html_escape(item["old_price"]) if item.get("old_price") else None
+                price_text = f"<s>{old_price}</s> {price} KGS 🔥" if old_price else f"{price} KGS"
+                lines.append(
+                    f"  • <b>{html_escape(item['title'])}</b> — "
+                    f"{price_text}; остаток: <code>{html_escape(total_stock)}</code> шт"
+                )
+            else:
+                lines.append(
+                    f"  • <b>{html_escape(item['title'])}</b> — "
+                    f"<code>{html_escape(stock_summary)}</code>"
+                )
+            if len("\n".join(lines)) > max_chars:
+                lines.append("…")
+                lines.append("Список сокращён. Для полной выгрузки используйте 📤 Экспорт остатков Excel.")
+                return "\n".join(lines).strip()
+        lines.append("")
+    return "\n".join(lines).strip()
+
 # --- ВХОД В АДМИНКУ ---
 @admin_router.message(Command("admin"))
 async def admin_mode_command(message: types.Message, state: FSMContext):
@@ -86,6 +213,30 @@ async def admin_mode_command(message: types.Message, state: FSMContext):
     await message.answer(
         text="⚙️ <b>Режим администратора активирован!</b>\nВыберите действие на клавиатуре ниже:",
         parse_mode="HTML",
+        reply_markup=get_admin_menu()
+    )
+
+@admin_router.message(Command("clear"))
+async def clear_chat_command(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    limit = 100
+    if len(parts) == 2 and parts[1].isdigit():
+        limit = max(1, min(int(parts[1]), 300))
+
+    deleted = 0
+    start_id = message.message_id
+    for message_id in range(start_id, max(0, start_id - limit), -1):
+        try:
+            await message.bot.delete_message(chat_id=message.chat.id, message_id=message_id)
+            deleted += 1
+        except Exception:
+            continue
+
+    await message.answer(
+        f"🧹 Очищено сообщений: {deleted}",
         reply_markup=get_admin_menu()
     )
 
@@ -108,7 +259,7 @@ async def admin_stock_take(message: types.Message):
     total_items_in_db = 0
     categories = await get_categories()
     for cat_id, cat_name in categories.items():
-        report += f"📂 <b>{cat_name}</b>\n"
+        report += f"📂 <b>{html_escape(cat_name)}</b>\n"
         goods = await get_products_by_category(cat_id)
         active_goods = [item for item in goods if sum(item["sizes"].values()) > 0]
         if not active_goods:
@@ -116,14 +267,59 @@ async def admin_stock_take(message: types.Message):
             continue
         for item in active_goods:
             total_items_in_db += 1
-            sizes_str = ", ".join([f"{size} ({count}шт)" for size, count in item["sizes"].items() if count > 0])
-            price_info = f"<s>{item['old_price']}</s> {item['price']} KGS (АКЦИЯ)" if item.get("old_price") else f"{item['price']} KGS"
-            report += f"  ├ <code>[{item['id']}]</code> <b>{item['title']}</b> — {price_info}\n"
+            sizes_str = ", ".join([f"{html_escape(size)} ({html_escape(count)}шт)" for size, count in item["sizes"].items() if count > 0])
+            price = html_escape(item["price"])
+            old_price = html_escape(item["old_price"]) if item.get("old_price") else None
+            price_info = f"<s>{old_price}</s> {price} KGS (СКИДКА)" if old_price else f"{price} KGS"
+            report += f"  ├ <code>[{html_escape(item['id'])}]</code> <b>{html_escape(item['title'])}</b> — {price_info}\n"
             report += f"  │   └ Остатки: {sizes_str}\n"
         report += "\n"
     if total_items_in_db == 0:
         report = "📋 <b>На складе сейчас абсолютно пусто! Все товары распроданы.</b>"
     await message.answer(text=report, parse_mode="HTML")
+
+@admin_router.message(Command("stock_export"))
+@admin_router.message(lambda message: message.text == "📤 Экспорт остатков Excel")
+async def admin_export_stock(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    rows = [[
+        "Категория", "ID", "Товар", "Размер", "Остаток",
+        "Цена", "Старая цена", "Скидка"
+    ]]
+    categories = await get_categories()
+    for cat_id, cat_name in categories.items():
+        goods = await get_products_by_category(cat_id)
+        for item in goods:
+            sizes = item.get("sizes") or {"": 0}
+            for size, count in sizes.items():
+                rows.append([
+                    cat_name,
+                    item["id"],
+                    item["title"],
+                    size or "Без размера",
+                    count,
+                    item["price"],
+                    item["old_price"] or "",
+                    "Да" if item.get("old_price") else "Нет"
+                ])
+
+    if len(rows) == 1:
+        await message.answer("На складе пока нет товаров для экспорта.", reply_markup=get_admin_menu())
+        return
+
+    report_date = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M")
+    file_bytes = make_xlsx(rows)
+    document = types.BufferedInputFile(
+        file_bytes,
+        filename=f"stock_export_{report_date}.xlsx"
+    )
+    await message.answer_document(
+        document=document,
+        caption=f"📤 Экспорт остатков: {len(rows) - 1} строк",
+        reply_markup=get_admin_menu()
+    )
 
 # --- ДОБАВЛЕНИЕ ТОВАРА ---
 @admin_router.message(lambda message: message.text == "➕ Добавить товар")
@@ -280,7 +476,7 @@ async def admin_execute_save_product(call: types.CallbackQuery, state: FSMContex
     summary_sizes = ", ".join([f"{k} ({v}шт)" for k, v in product_sizes.items()])
 
     await call.message.answer(
-        text=f"✅ <b>Товар успешно добавлен в Redis!</b>\n\nID: <code>{product_id}</code>\nРаздел: {cat_name}\nНазвание: {product_title}\nФотографий загружено: {len(photos_list)}\nСклад: <code>{summary_sizes}</code>",
+        text=f"✅ <b>Товар успешно добавлен в Redis!</b>\n\nID: <code>{html_escape(product_id)}</code>\nРаздел: {html_escape(cat_name)}\nНазвание: {html_escape(product_title)}\nФотографий загружено: {html_escape(len(photos_list))}\nСклад: <code>{html_escape(summary_sizes)}</code>",
         parse_mode="HTML",
         reply_markup=get_admin_menu()
     )
@@ -297,7 +493,12 @@ async def admin_change_price_start(message: types.Message, state: FSMContext):
     for cat_id, cat_name in categories.items():
         builder.button(text=f"В разделе {cat_name}", callback_data=f"price_cat:{cat_id}")
     builder.adjust(1)
-    await message.answer("В какой категории находится товар?", reply_markup=builder.as_markup())
+    overview = await build_category_products_overview(show_prices=True)
+    await message.answer(
+        f"🏷 <b>Товары по категориям:</b>\n\n{overview}\n\nВыберите категорию:",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
     await state.set_state(ChangePriceStates.choosing_item)
 
 @admin_router.callback_query(lambda call: call.data.startswith("price_cat:"), ChangePriceStates.choosing_item)
@@ -326,7 +527,7 @@ async def admin_price_choose_mode(call: types.CallbackQuery, state: FSMContext):
     builder.button(text="❌ Сбросить акцию", callback_data="price_mode:reset")
     builder.adjust(1)
     item = await get_single_product(item_id)
-    await call.message.answer(text=f"Товар: <b>{item['title']}</b>\nЦена: {item['price']} KGS", parse_mode="HTML", reply_markup=builder.as_markup())
+    await call.message.answer(text=f"Товар: <b>{html_escape(item['title'])}</b>\nЦена: {html_escape(item['price'])} KGS", parse_mode="HTML", reply_markup=builder.as_markup())
     await state.set_state(ChangePriceStates.waiting_for_new_price)
 
 @admin_router.callback_query(lambda call: call.data.startswith("price_mode:"), ChangePriceStates.waiting_for_new_price)
@@ -360,7 +561,7 @@ async def admin_price_execute(message: types.Message, state: FSMContext):
     is_promo = (mode == "promo")
     await update_product_price(item_id, new_price, is_promo)
     item = await get_single_product(item_id)
-    msg = f"🔥 Акция! <s>{item['old_price']}</s> {item['price']} KGS" if is_promo else f"✅ Цена: {item['price']} KGS"
+    msg = f"🔥 Скидка! <s>{html_escape(item['old_price'])}</s> {html_escape(item['price'])} KGS" if is_promo else f"✅ Цена: {html_escape(item['price'])} KGS"
     await message.answer(text=msg, parse_mode="HTML", reply_markup=get_admin_menu())
     await state.clear()
 
@@ -374,7 +575,12 @@ async def admin_manage_stock_start(message: types.Message, state: FSMContext):
     for cat_id, cat_name in categories.items():
         builder.button(text=f"В разделе {cat_name}", callback_data=f"stock_cat:{cat_id}")
     builder.adjust(1)
-    await message.answer("Из какой категории списать?", reply_markup=builder.as_markup())
+    overview = await build_category_products_overview(show_prices=False)
+    await message.answer(
+        f"📉 <b>Остатки по категориям:</b>\n\n{overview}\n\nВыберите категорию для списания:",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
     await state.set_state(ManageStockStates.choosing_item)
 
 @admin_router.callback_query(lambda call: call.data.startswith("stock_cat:"), ManageStockStates.choosing_item)
@@ -386,10 +592,25 @@ async def admin_stock_choose_item(call: types.CallbackQuery, state: FSMContext):
         return
     await call.answer()
     builder = InlineKeyboardBuilder()
+    summary_lines = ["📦 <b>Остатки в выбранной категории:</b>\n"]
     for item in goods:
-        builder.button(text=f"📦 {item['title']}", callback_data=f"stock_item:{cat_id}:{item['id']}")
+        total_stock = sum(item.get("sizes", {}).values())
+        stock_summary = format_stock_summary(item.get("sizes", {}))
+        summary_lines.append(
+            f"• <b>{html_escape(item['title'])}</b> — "
+            f"<code>{html_escape(stock_summary)}</code>"
+        )
+        button_title = compact_button_text(item["title"])
+        builder.button(
+            text=f"📦 {button_title} — {total_stock} шт",
+            callback_data=f"stock_item:{cat_id}:{item['id']}"
+        )
     builder.adjust(1)
-    await call.message.answer("Выберите ТОВАР:", reply_markup=builder.as_markup())
+    await call.message.answer(
+        "\n".join(summary_lines) + "\n\nВыберите товар для списания:",
+        parse_mode="HTML",
+        reply_markup=builder.as_markup()
+    )
     await state.set_state(ManageStockStates.choosing_size)
 
 @admin_router.callback_query(lambda call: call.data.startswith("stock_item:"), ManageStockStates.choosing_size)
@@ -511,7 +732,7 @@ async def admin_show_analytics(message: types.Message):
     
     if data["top_categories"]:
         for idx, (cat_name, views) in enumerate(data["top_categories"], 1):
-            report += f" {idx}. {cat_name} — <code>{views}</code> переходов\n"
+            report += f" {idx}. {html_escape(cat_name)} — <code>{html_escape(views)}</code> переходов\n"
     else:
         report += "  └ <i>Данных по кликам пока нет</i>\n"
         

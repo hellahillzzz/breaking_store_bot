@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  bot:
+    build: .
+    container_name: shop_bot
+    restart: always
+    env_file:
+    - .env
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=my_secure_redis_password  # Задаем пароль для бота
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:alpine
+    container_name: shop_redis
+    restart: always
+    # Запускаем Redis с требованием пароля и включенным сохранением AOF
+    command: redis-server --appendonly yes --requirepass my_secure_redis_password
+    volumes:
+      - redis_data:/data
+
+volumes:
+  redis_data:

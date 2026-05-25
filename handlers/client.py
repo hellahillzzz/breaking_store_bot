@@ -1,4 +1,5 @@
 # handlers/client.py
+from html import escape
 import logging
 from aiogram import Router, types, Bot
 from aiogram.filters import Command
@@ -18,6 +19,9 @@ client_router = Router()
 
 class OrderProcessStates(StatesGroup):
     waiting_for_phone = State()
+
+def html_escape(value) -> str:
+    return escape(str(value), quote=False)
 
 def get_main_menu():
     kb = [
@@ -44,8 +48,14 @@ def get_phone_request_keyboard():
 async def get_categories_keyboard():
     builder = InlineKeyboardBuilder()
     categories = await get_categories()
+
+    builder.button(text="🔥 Распродажа", callback_data="sale_items")
     for cat_id, cat_name in categories.items():
-        builder.button(text=cat_name, callback_data=f"category_{cat_id}")
+        # База теперь сама возвращает "🧥 Верхняя одежда / Куртки"
+        # Нам остаётся только добавить шаблон "В разделе " перед этим
+        button_text = f"В разделе {cat_name}"
+        builder.button(text=button_text, callback_data=f"category_{cat_id}")
+        
     builder.adjust(1)
     return builder.as_markup()
 
@@ -56,6 +66,39 @@ def get_product_sizes_keyboard(product_id: str, sizes_dict: dict):
             builder.button(text=f"{size_name}", callback_data=f"buy_size:{product_id}:{size_name}")
     builder.adjust(4)
     return builder.as_markup()
+
+async def send_product_card(message: types.Message, item: dict):
+    safe_title = html_escape(item["title"])
+    safe_description = html_escape(item["description"])
+    safe_price = html_escape(item["price"])
+    safe_old_price = html_escape(item["old_price"]) if item.get("old_price") else None
+    price_text = (
+        f"🔥 <b>Скидка:</b> <s>{safe_old_price}</s> <b>{safe_price} сом</b>"
+        if safe_old_price else f"<b>{safe_price} сом</b>"
+    )
+    desc_text = f"📝 {safe_description}\n\n" if safe_description else ""
+    caption = f"🏷 <b>{safe_title}</b>\n\n{desc_text}💰 Цена: {price_text}\n👇 Выберите размер:"
+    reply_markup = get_product_sizes_keyboard(item["id"], item["sizes"])
+
+    images = item["image"]
+    if isinstance(images, list) and len(images) > 1:
+        media_group = MediaGroupBuilder()
+        media_group.add_photo(media=images[0], caption=caption, parse_mode="HTML")
+        for img_id in images[1:]:
+            media_group.add_photo(media=img_id)
+        try:
+            await message.answer_media_group(media=media_group.build())
+            await message.answer(
+                text=f"👆 Выберите размер для заказа <b>{safe_title}</b>:",
+                parse_mode="HTML",
+                reply_markup=reply_markup
+            )
+        except Exception as e:
+            logging.error(f"Ошибка вывода медиагруппы: {e}")
+            await message.answer(text=caption, parse_mode="HTML", reply_markup=reply_markup)
+    else:
+        single_img = images[0] if isinstance(images, list) else images
+        await message.answer_photo(photo=single_img, caption=caption, parse_mode="HTML", reply_markup=reply_markup)
 
 # --- СТАРТ БОТА ---
 @client_router.message(Command("start"))
@@ -73,15 +116,15 @@ async def go_to_main_menu(message: types.Message, state: FSMContext):
 @client_router.message(lambda message: message.text == "📍 Адрес магазина")
 async def show_address(message: types.Message):
     address_text = (
-        "📍 <b>Наш address:</b>\n"
-        "г. Бишкек, ул. Примерная, 123 (ТЦ 'Breaking', 2 этаж)\n\n"
+        "📍 <b>Наш адрес:</b>\n"
+        "г. Бишкек, ТЦ Seoul Plaza, 5 этаж-506, 2 этаж\n\n"
         "⏰ <b>Режим работы:</b> Каждый день с 10:00 до 21:00"
     )
     await message.answer(address_text, parse_mode="HTML")
 
 @client_router.message(lambda message: message.text == "📱 Наш Инстаграм")
 async def show_instagram(message: types.Message):
-    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking_store'>@breaking_store</a>"
+    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking.store'>@breaking.store</a>"
     await message.answer(insta_text, parse_mode="HTML")
 
 # --- ВЫВОД КАТЕГОРИЙ ---
@@ -89,9 +132,30 @@ async def show_instagram(message: types.Message):
 async def show_catalog(message: types.Message):
     markup = await get_categories_keyboard()
     if markup.inline_keyboard:
-        await message.answer("Выбери интересующий раздел:", reply_markup=markup)
+        await message.answer("Выберите категорию:", reply_markup=markup)
     else:
         await message.answer("В каталоге пока нет доступных категорий.")
+
+@client_router.callback_query(lambda call: call.data == "sale_items")
+async def show_sale_products(call: types.CallbackQuery):
+    categories = await get_categories()
+    sale_goods = []
+    for cat_id in categories:
+        goods = await get_products_by_category(cat_id)
+        sale_goods.extend([
+            item for item in goods
+            if item.get("old_price") and sum(item.get("sizes", {}).values()) > 0
+        ])
+
+    if not sale_goods:
+        await call.answer("Сейчас товаров со скидкой нет.", show_alert=True)
+        return
+
+    await call.answer()
+    await log_user_activity(call.from_user.id, "sale_view")
+    await call.message.answer("🔥 <b>Распродажа:</b> товары со скидкой", parse_mode="HTML", reply_markup=get_catalog_nav_menu())
+    for item in sale_goods:
+        await send_product_card(call.message, item)
 
 # --- ВЫВОД ТОВАРОВ В КАТЕГОРИИ ---
 @client_router.callback_query(lambda call: call.data.startswith("category_"))
@@ -99,6 +163,7 @@ async def show_products_by_category(call: types.CallbackQuery):
     cat_id = call.data.split("_")[1]
     all_goods = await get_products_by_category(cat_id)
     cat_name = await get_category_name(cat_id)
+    safe_cat_name = html_escape(cat_name)
 
     # Фильтруем только те товары, у которых физически есть размеры в наличии
     available_goods = [item for item in all_goods if sum(item.get("sizes", {}).values()) > 0]
@@ -108,49 +173,25 @@ async def show_products_by_category(call: types.CallbackQuery):
         return
 
     await call.answer()
-    await call.message.answer(f"📦 Показываем товары в категории: <b>{cat_name}</b>", parse_mode="HTML", reply_markup=get_catalog_nav_menu())
+    await call.message.answer(f"📦 Показываем товары в категории: <b>{safe_cat_name}</b>", parse_mode="HTML", reply_markup=get_catalog_nav_menu())
 
     for item in available_goods:
-        price_text = f"<s>{item['old_price']}</s> <b>{item['price']} сом</b> 🔥" if item.get("old_price") else f"<b>{item['price']} сом</b>"
-        desc_text = f"📝 {item['description']}\n\n" if item.get("description") else ""
-        caption = f"🏷 <b>{item['title']}</b>\n\n{desc_text}💰 Цена: {price_text}\n👇 Выберите размер:"
-
-        images = item["image"]
-        
-        # Если загружено несколько фоток (альбом)
-        if isinstance(images, list) and len(images) > 1:
-            media_group = MediaGroupBuilder()
-            media_group.add_photo(media=images[0], caption=caption, parse_mode="HTML")
-            for img_id in images[1:]:
-                media_group.add_photo(media=img_id)
-            try:
-                await call.message.answer_media_group(media=media_group.build())
-                # Кнопки размеров привязываем к отдельному текстовому сообщению под альбомом
-                await call.message.answer(
-                    text=f"👆 Выберите размер для заказа <b>{item['title']}</b>:", 
-                    parse_mode="HTML", 
-                    reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"])
-                )
-            except Exception as e:
-                logging.error(f"Ошибка вывода медиагруппы: {e}")
-                await call.message.answer(text=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
-        else:
-            # Если фотка всего одна
-            single_img = images[0] if isinstance(images, list) else images
-            await call.message.answer_photo(photo=single_img, caption=caption, parse_mode="HTML", reply_markup=get_product_sizes_keyboard(item["id"], item["sizes"]))
+        await send_product_card(call.message, item)
 
 # --- ПРЕДВАРИТЕЛЬНЫЙ ВЫБОР РАЗМЕРА ---
 @client_router.callback_query(lambda call: call.data.startswith("buy_size:"))
 async def client_confirm_order(call: types.CallbackQuery):
     _, product_id, size_name = call.data.split(":")
     product = await get_single_product(product_id)
+    safe_title = html_escape(product["title"])
+    safe_size = html_escape(size_name)
 
     builder = InlineKeyboardBuilder()
     builder.button(text="✅ Да, отправить менеджеру", callback_data=f"order_confirm:{product_id}:{size_name}")
     builder.button(text="❌ Отмена", callback_data="order_cancel")
     builder.adjust(1)
 
-    await call.message.answer(f"🛒 <b>Подтверждение:</b> {product['title']}, размер {size_name}. Передать менеджеру?", parse_mode="HTML", reply_markup=builder.as_markup())
+    await call.message.answer(f"🛒 <b>Подтверждение:</b> {safe_title}, размер {safe_size}. Передать менеджеру?", parse_mode="HTML", reply_markup=builder.as_markup())
 
 # --- ЗАПРОС КОНТАКТНЫХ ДАННЫХ ---
 @client_router.callback_query(lambda call: call.data.startswith("order_confirm:"))
@@ -192,14 +233,14 @@ async def finalize_order(message: types.Message, state: FSMContext, bot: Bot):
     else:
         return await message.answer("Пожалуйста, используйте кнопки на клавиатуре ниже для отправки заказа!")
 
-    username_str = f" (@{message.from_user.username})" if message.from_user.username else " (Нет юзернейма!)"
+    username_str = f" (@{html_escape(message.from_user.username)})" if message.from_user.username else " (Нет юзернейма!)"
     msg = (
         f"⚡️ <b>ЗАКАЗ!</b>\n"
-        f"👤 Клиент: {message.from_user.full_name}{username_str}\n"
-        f"📞 Номер: <code>{phone_info}</code>\n"
-        f"👕 Товар: {product['title']}\n"
-        f"📏 Размер: {user_data['order_size']}\n"
-        f"💰 Цена: {product['price']} сом"
+        f"👤 Клиент: {html_escape(message.from_user.full_name)}{username_str}\n"
+        f"📞 Номер: <code>{html_escape(phone_info)}</code>\n"
+        f"👕 Товар: {html_escape(product['title'])}\n"
+        f"📏 Размер: {html_escape(user_data['order_size'])}\n"
+        f"💰 Цена: {html_escape(product['price'])} сом"
     )
 
     try:
