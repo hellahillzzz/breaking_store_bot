@@ -9,5 +9,5 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 # Эти данные не секретные, их можно оставить прямо в коде
-ADMIN_IDS = [642038085]  # Твой ID
+ADMIN_IDS = [642038085, 892662579]  # Твой ID
 ORDER_CHAT_ID = -5235423372

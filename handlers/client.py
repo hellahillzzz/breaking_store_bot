@@ -104,27 +104,30 @@ async def send_product_card(message: types.Message, item: dict):
 @client_router.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("🔥 <b>Добро пожаловать в Breaking Store!</b>", parse_mode="HTML", reply_markup=get_main_menu())
+    await message.answer("🔥 <b>Добро пожаловать в Наш магазин!</b>", parse_mode="HTML", reply_markup=get_main_menu())
 
 # --- НАВИГАЦИЯ НАЗАД ---
 @client_router.message(lambda message: message.text == "⬅️ Назад в главное меню")
 async def go_to_main_menu(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("Вы вернулись в главное меню. Выберите действие:", reply_markup=get_main_menu())
+    await message.answer("Вы вернулись в главное меню.", reply_markup=get_main_menu())
+    markup = await get_categories_keyboard()
+    if markup.inline_keyboard:
+        await message.answer("Выберите категорию:", reply_markup=markup)
 
 # --- ИНФОРМАЦИОННЫЕ КНОПКИ ---
 @client_router.message(lambda message: message.text == "📍 Адрес магазина")
 async def show_address(message: types.Message):
     address_text = (
         "📍 <b>Наш адрес:</b>\n"
-        "г. Бишкек, ТЦ Seoul Plaza, 5 этаж-506, 2 этаж\n\n"
+        "г. Бишкек, ул Напримерная 174\n\n"
         "⏰ <b>Режим работы:</b> Каждый день с 10:00 до 21:00"
     )
     await message.answer(address_text, parse_mode="HTML")
 
 @client_router.message(lambda message: message.text == "📱 Наш Инстаграм")
 async def show_instagram(message: types.Message):
-    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/breaking.store'>@breaking.store</a>"
+    insta_text = "📱 <b>Наш Инстаграм:</b>\n👉 <a href='https://instagram.com/instagram'>@instagram</a>"
     await message.answer(insta_text, parse_mode="HTML")
 
 # --- ВЫВОД КАТЕГОРИЙ ---
@@ -220,7 +223,11 @@ async def cancel_order_inline(call: types.CallbackQuery, state: FSMContext):
 async def finalize_order(message: types.Message, state: FSMContext, bot: Bot):
     if message.text == "⬅️ Назад в главное меню":
         await state.clear()
-        return await message.answer("Заказ отменен. Вы вернулись в главное меню.", reply_markup=get_main_menu())
+        await message.answer("Заказ отменен. Вы вернулись в главное меню.", reply_markup=get_main_menu())
+        markup = await get_categories_keyboard()
+        if markup.inline_keyboard:
+            await message.answer("Выберите категорию:", reply_markup=markup)
+        return
 
     user_data = await state.get_data()
     product = await get_single_product(user_data["order_product_id"])

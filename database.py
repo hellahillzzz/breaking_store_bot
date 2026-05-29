@@ -169,11 +169,24 @@ async def log_user_activity(user_id: int, action_type: str, detail: str = ""):
 async def get_analytics_report() -> dict:
     """Собирает метрики трафика из Redis за сегодня и за всё время"""
     today = datetime.date.today().isoformat()
+    week_dates = [
+        (datetime.date.today() - datetime.timedelta(days=offset)).isoformat()
+        for offset in range(7)
+    ]
 
     # Запрашиваем текущие метрики
     daily_users_count = await redis_client.scard(f"analytics:daily_users:{today}") or 0
     daily_catalog_views = await redis_client.get(f"analytics:daily:{today}:catalog_view") or 0
     daily_orders = await redis_client.get(f"analytics:daily:{today}:order_success") or 0
+
+    weekly_user_keys = [f"analytics:daily_users:{day}" for day in week_dates]
+    weekly_users_set = await redis_client.sunion(*weekly_user_keys)
+    weekly_users_count = len(weekly_users_set)
+    weekly_catalog_views = 0
+    weekly_orders = 0
+    for day in week_dates:
+        weekly_catalog_views += int(await redis_client.get(f"analytics:daily:{day}:catalog_view") or 0)
+        weekly_orders += int(await redis_client.get(f"analytics:daily:{day}:order_success") or 0)
 
     total_users_ever = await redis_client.get("analytics:total:new_user") or 0
     total_catalog_views = await redis_client.get("analytics:total:catalog_view") or 0
@@ -194,8 +207,20 @@ async def get_analytics_report() -> dict:
         "today_users": int(daily_users_count),
         "today_catalog": int(daily_catalog_views),
         "today_orders": int(daily_orders),
+        "week_users": int(weekly_users_count),
+        "week_catalog": int(weekly_catalog_views),
+        "week_orders": int(weekly_orders),
         "total_users": int(total_users_ever),
         "total_catalog": int(total_catalog_views),
         "total_orders": int(total_orders),
         "top_categories": top_categories
     }
+
+async def clear_analytics():
+    """Удаляет все ключи мониторинга трафика."""
+    keys = []
+    async for key in redis_client.scan_iter("analytics:*"):
+        keys.append(key)
+    if keys:
+        await redis_client.delete(*keys)
+    return len(keys)

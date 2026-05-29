@@ -13,7 +13,7 @@ from config import ADMIN_IDS
 from database import (
     get_categories, get_category_name, get_products_by_category, get_single_product,
     add_product_to_db, update_product_price, reset_product_promo,
-    reduce_product_stock, delete_full_product, get_analytics_report
+    reduce_product_stock, delete_full_product, get_analytics_report, clear_analytics
 )
 
 admin_router = Router()
@@ -53,7 +53,8 @@ def get_admin_menu():
         [types.KeyboardButton(text="➕ Добавить товар"), types.KeyboardButton(text="📉 Списать остатки")],
         [types.KeyboardButton(text="🏷 Изменить цену / Акция"), types.KeyboardButton(text="📦 Инвентаризация")],
         [types.KeyboardButton(text="📤 Экспорт остатков Excel")],
-        [types.KeyboardButton(text="📊 Аналитика трафика"), types.KeyboardButton(text="⬅️ Выйти из админки")]
+        [types.KeyboardButton(text="📊 Аналитика трафика"), types.KeyboardButton(text="🧹 Очистить мониторинг")],
+        [types.KeyboardButton(text="⬅️ Выйти из админки")]
     ]
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
@@ -248,7 +249,7 @@ async def admin_cancel_handler(message: types.Message, state: FSMContext):
     if current_state is not None:
         await state.clear()
     from handlers.client import get_main_menu
-    await message.answer("Режим администратора закрыт. Состояние сброшено.", reply_markup=get_main_menu())
+    await message.answer("Режим администратора закрыт.", reply_markup=get_main_menu())
 
 # --- ИНВЕНТАРИЗАЦИЯ ---
 @admin_router.message(lambda message: message.text == "📦 Инвентаризация")
@@ -476,7 +477,7 @@ async def admin_execute_save_product(call: types.CallbackQuery, state: FSMContex
     summary_sizes = ", ".join([f"{k} ({v}шт)" for k, v in product_sizes.items()])
 
     await call.message.answer(
-        text=f"✅ <b>Товар успешно добавлен в Redis!</b>\n\nID: <code>{html_escape(product_id)}</code>\nРаздел: {html_escape(cat_name)}\nНазвание: {html_escape(product_title)}\nФотографий загружено: {html_escape(len(photos_list))}\nСклад: <code>{html_escape(summary_sizes)}</code>",
+        text=f"✅ <b>Товар успешно добавлен в  Базу данных!</b>\n\nID: <code>{html_escape(product_id)}</code>\nРаздел: {html_escape(cat_name)}\nНазвание: {html_escape(product_title)}\nФотографий загружено: {html_escape(len(photos_list))}\nСклад: <code>{html_escape(summary_sizes)}</code>",
         parse_mode="HTML",
         reply_markup=get_admin_menu()
     )
@@ -713,6 +714,12 @@ async def admin_show_analytics(message: types.Message):
     conversion_today = 0.0
     if data["today_users"] > 0 and data["today_orders"] > 0:
         conversion_today = (data["today_orders"] / data["today_users"]) * 100
+    conversion_week = 0.0
+    if data["week_users"] > 0 and data["week_orders"] > 0:
+        conversion_week = (data["week_orders"] / data["week_users"]) * 100
+    conversion_total = 0.0
+    if data["total_users"] > 0 and data["total_orders"] > 0:
+        conversion_total = (data["total_orders"] / data["total_users"]) * 100
 
     report = (
         "📊 <b>МОНИТОРИНГ ТРАФИКА И КОНВЕРСИИ</b>\n\n"
@@ -721,11 +728,18 @@ async def admin_show_analytics(message: types.Message):
         f"• Просмотров каталога: <code>{data['today_catalog']}</code> раз\n"
         f"• Оформлено заказов: <code>{data['today_orders']}</code> шт.\n"
         f"• Конверсия за смену: <code>{conversion_today:.1f}%</code>\n\n"
+
+        f"🗓 <b>За последние 7 дней:</b>\n"
+        f"• Уникальных клиентов: <code>{data['week_users']}</code> чел.\n"
+        f"• Просмотров каталога: <code>{data['week_catalog']}</code> раз\n"
+        f"• Оформлено заказов: <code>{data['week_orders']}</code> шт.\n"
+        f"• Конверсия за неделю: <code>{conversion_week:.1f}%</code>\n\n"
         
         f"📈 <b>За всё время работы:</b>\n"
         f"• Всего уникальных клиентов: <code>{data['total_users']}</code> чел.\n"
         f"• Общих просмотров каталога: <code>{data['total_catalog']}</code>\n"
-        f"• Всего успешных заказов: <code>{data['total_orders']}</code>\n\n"
+        f"• Всего успешных заказов: <code>{data['total_orders']}</code>\n"
+        f"• Общая конверсия: <code>{conversion_total:.1f}%</code>\n\n"
         
         "🔥 <b>Рейтинг популярности разделов:</b>\n"
     )
@@ -737,3 +751,37 @@ async def admin_show_analytics(message: types.Message):
         report += "  └ <i>Данных по кликам пока нет</i>\n"
         
     await message.answer(text=report, parse_mode="HTML")
+
+@admin_router.message(lambda message: message.text == "🧹 Очистить мониторинг")
+async def admin_clear_analytics_prompt(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ Да, очистить", callback_data="analytics_clear_confirm")
+    builder.button(text="❌ Отмена", callback_data="analytics_clear_cancel")
+    builder.adjust(1)
+    await message.answer(
+        "⚠️ Очистить весь мониторинг трафика? Это удалит статистику за сегодня, неделю и всё время.",
+        reply_markup=builder.as_markup()
+    )
+
+@admin_router.callback_query(lambda call: call.data == "analytics_clear_cancel")
+async def admin_clear_analytics_cancel(call: types.CallbackQuery):
+    await call.answer("Отменено")
+    await call.message.delete()
+
+@admin_router.callback_query(lambda call: call.data == "analytics_clear_confirm")
+async def admin_clear_analytics_confirm(call: types.CallbackQuery):
+    if call.from_user.id not in ADMIN_IDS:
+        await call.answer()
+        return
+
+    deleted = await clear_analytics()
+    await call.answer("Мониторинг очищен", show_alert=True)
+    await call.message.answer(
+        f"🧹 Мониторинг очищен. Удалено ключей: <code>{deleted}</code>",
+        parse_mode="HTML",
+        reply_markup=get_admin_menu()
+    )
+    await call.message.delete()
