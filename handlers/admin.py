@@ -50,11 +50,27 @@ SHOES_SIZES = ["36", "37", "38", "39", "40", "41", "42", "43", "44", "45"]
 
 def get_admin_menu():
     kb = [
-        [types.KeyboardButton(text="➕ Добавить товар"), types.KeyboardButton(text="📉 Списать остатки")],
-        [types.KeyboardButton(text="🏷 Изменить цену / Акция"), types.KeyboardButton(text="📦 Инвентаризация")],
-        [types.KeyboardButton(text="📤 Экспорт остатков Excel")],
-        [types.KeyboardButton(text="📊 Аналитика трафика"), types.KeyboardButton(text="🧹 Очистить мониторинг")],
+        [types.KeyboardButton(text="📦 Инвентаризация")],
+        [types.KeyboardButton(text="📊 Аналитика трафика")],
+        [types.KeyboardButton(text="🏷 Изменение цены / скидка")],
         [types.KeyboardButton(text="⬅️ Выйти из админки")]
+    ]
+    return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_inventory_menu():
+    kb = [
+        [types.KeyboardButton(text="📋 Товары в наличии")],
+        [types.KeyboardButton(text="➕ Добавить товар"), types.KeyboardButton(text="📉 Списать остатки")],
+        [types.KeyboardButton(text="📤 Экспорт остатков Excel")],
+        [types.KeyboardButton(text="⬅️ Назад в админку")]
+    ]
+    return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+def get_analytics_menu():
+    kb = [
+        [types.KeyboardButton(text="📈 Показать аналитику")],
+        [types.KeyboardButton(text="🧹 Очистить мониторинг")],
+        [types.KeyboardButton(text="⬅️ Назад в админку")]
     ]
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
@@ -241,6 +257,25 @@ async def clear_chat_command(message: types.Message):
         reply_markup=get_admin_menu()
     )
 
+@admin_router.message(lambda message: message.text == "⬅️ Назад в админку")
+async def admin_back_to_main_menu(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Главное меню админки:", reply_markup=get_admin_menu())
+
+@admin_router.message(lambda message: message.text == "📦 Инвентаризация")
+async def admin_inventory_menu(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await message.answer("📦 Инвентаризация: выберите действие", reply_markup=get_inventory_menu())
+
+@admin_router.message(lambda message: message.text == "📊 Аналитика трафика")
+async def admin_analytics_menu(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await state.clear()
+    await message.answer("📊 Аналитика трафика: выберите действие", reply_markup=get_analytics_menu())
+
 # --- ВЫХОД / ОТМЕНА ---
 @admin_router.message(Command("cancel"))
 @admin_router.message(lambda message: message.text == "⬅️ Выйти из админки")
@@ -252,7 +287,7 @@ async def admin_cancel_handler(message: types.Message, state: FSMContext):
     await message.answer("Режим администратора закрыт.", reply_markup=get_main_menu())
 
 # --- ИНВЕНТАРИЗАЦИЯ ---
-@admin_router.message(lambda message: message.text == "📦 Инвентаризация")
+@admin_router.message(lambda message: message.text == "📋 Товары в наличии")
 async def admin_stock_take(message: types.Message):
     if message.from_user.id not in ADMIN_IDS:
         return
@@ -277,7 +312,7 @@ async def admin_stock_take(message: types.Message):
         report += "\n"
     if total_items_in_db == 0:
         report = "📋 <b>На складе сейчас абсолютно пусто! Все товары распроданы.</b>"
-    await message.answer(text=report, parse_mode="HTML")
+    await message.answer(text=report, parse_mode="HTML", reply_markup=get_inventory_menu())
 
 @admin_router.message(Command("stock_export"))
 @admin_router.message(lambda message: message.text == "📤 Экспорт остатков Excel")
@@ -307,7 +342,7 @@ async def admin_export_stock(message: types.Message):
                 ])
 
     if len(rows) == 1:
-        await message.answer("На складе пока нет товаров для экспорта.", reply_markup=get_admin_menu())
+        await message.answer("На складе пока нет товаров для экспорта.", reply_markup=get_inventory_menu())
         return
 
     report_date = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M")
@@ -319,7 +354,7 @@ async def admin_export_stock(message: types.Message):
     await message.answer_document(
         document=document,
         caption=f"📤 Экспорт остатков: {len(rows) - 1} строк",
-        reply_markup=get_admin_menu()
+        reply_markup=get_inventory_menu()
     )
 
 # --- ДОБАВЛЕНИЕ ТОВАРА ---
@@ -479,13 +514,14 @@ async def admin_execute_save_product(call: types.CallbackQuery, state: FSMContex
     await call.message.answer(
         text=f"✅ <b>Товар успешно добавлен в  Базу данных!</b>\n\nID: <code>{html_escape(product_id)}</code>\nРаздел: {html_escape(cat_name)}\nНазвание: {html_escape(product_title)}\nФотографий загружено: {html_escape(len(photos_list))}\nСклад: <code>{html_escape(summary_sizes)}</code>",
         parse_mode="HTML",
-        reply_markup=get_admin_menu()
+        reply_markup=get_inventory_menu()
     )
     await call.message.delete()
     await state.clear()
 
 # --- ИЗМЕНЕНИЕ ЦЕН / АКЦИИ ---
 @admin_router.message(lambda message: message.text == "🏷 Изменить цену / Акция")
+@admin_router.message(lambda message: message.text == "🏷 Изменение цены / скидка")
 async def admin_change_price_start(message: types.Message, state: FSMContext):
     if message.from_user.id not in ADMIN_IDS:
         return
@@ -673,7 +709,7 @@ async def admin_stock_execute_reduce(message: types.Message, state: FSMContext):
         msg = await message.answer(f"Выберите следующий размер у {updated_item['title']}:", reply_markup=markup)
         await state.update_data(last_stock_msg_id=msg.message_id)
     else:
-        await message.answer("📦 Все размеры этого товара полностью списаны в ноль!", reply_markup=get_admin_menu())
+        await message.answer("📦 Все размеры этого товара полностью списаны в ноль!", reply_markup=get_inventory_menu())
         await state.clear()
 
 # --- ПОЛНОЕ УДАЛЕНИЕ КАРТОЧКИ ---
@@ -693,7 +729,7 @@ async def admin_stock_delete_full(call: types.CallbackQuery, state: FSMContext):
     goods = await get_products_by_category(cat_id)
     
     if not goods:
-        await call.message.answer(text="📦 В этой категории больше нет товаров.", reply_markup=get_admin_menu())
+        await call.message.answer(text="📦 В этой категории больше нет товаров.", reply_markup=get_inventory_menu())
     else:
         builder = InlineKeyboardBuilder()
         for remaining_item in goods:
@@ -704,7 +740,7 @@ async def admin_stock_delete_full(call: types.CallbackQuery, state: FSMContext):
     await state.clear()
 
 # --- ОТЧЕТ САМОПИСНОЙ АНАЛИТИКИ ТРАФИКА ---
-@admin_router.message(lambda message: message.text == "📊 Аналитика трафика")
+@admin_router.message(lambda message: message.text == "📈 Показать аналитику")
 async def admin_show_analytics(message: types.Message):
     if message.from_user.id not in ADMIN_IDS:
         return
@@ -750,7 +786,7 @@ async def admin_show_analytics(message: types.Message):
     else:
         report += "  └ <i>Данных по кликам пока нет</i>\n"
         
-    await message.answer(text=report, parse_mode="HTML")
+    await message.answer(text=report, parse_mode="HTML", reply_markup=get_analytics_menu())
 
 @admin_router.message(lambda message: message.text == "🧹 Очистить мониторинг")
 async def admin_clear_analytics_prompt(message: types.Message):
@@ -782,6 +818,6 @@ async def admin_clear_analytics_confirm(call: types.CallbackQuery):
     await call.message.answer(
         f"🧹 Мониторинг очищен. Удалено ключей: <code>{deleted}</code>",
         parse_mode="HTML",
-        reply_markup=get_admin_menu()
+        reply_markup=get_analytics_menu()
     )
     await call.message.delete()

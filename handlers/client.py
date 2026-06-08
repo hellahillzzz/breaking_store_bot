@@ -5,11 +5,11 @@ from aiogram import Router, types, Bot
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.utils.media_group import MediaGroupBuilder
 
-from config import ORDER_CHAT_ID
+from config import ORDER_CHAT_ID, MINI_APP_URL
 from database import (
     get_categories, get_products_by_category, get_single_product, 
     get_category_name, log_user_activity
@@ -25,9 +25,11 @@ def html_escape(value) -> str:
 
 def get_main_menu():
     kb = [
-        [KeyboardButton(text="🛍 Смотреть Каталог")], 
+        [KeyboardButton(text="🛍 Смотреть Каталог")],
         [KeyboardButton(text="📍 Адрес магазина"), KeyboardButton(text="📱 Наш Инстаграм")]
     ]
+    if MINI_APP_URL:
+        kb.insert(0, [KeyboardButton(text="📲 Открыть каталог", web_app=WebAppInfo(url=MINI_APP_URL))])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 def get_catalog_nav_menu():
